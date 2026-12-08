@@ -9,6 +9,7 @@ import { LOGOUT_USER, SEARCH_ACADEMIC_RULES, GET_CURRENT_DATETIME, GET_KRS_SCHED
 import { getLLM } from "./lib/llm";
 import { MemoryManager } from "./lib/memory";
 import { getKrsSystemPrompt } from "./lib/prompts";
+import { formatToolTrace, parseEvalScenario, saveEvalLog } from "./lib/eval-logger";
 
 const PUBLIC_TOOLS: StructuredToolInterface[] = [GET_CURRENT_DATETIME, GET_KRS_SCHEDULE_STATUS, SEARCH_ACADEMIC_RULES];
 
@@ -153,7 +154,8 @@ KONTEKS MAHASISWA SAAT INI:
     return [systemPrompt, ...workingMemory, new HumanMessage(userMessage)];
   }
 
-  public async streamResponse(userMessage: string): Promise<ReadableStream> {
+  public async streamResponse(rawMessage: string): Promise<ReadableStream> {
+    const { message: userMessage, scenario } = parseEvalScenario(rawMessage);
     const requestId = randomUUID();
     const startedAt = Date.now();
     const availableTools = this.getAvailableTools();
@@ -216,6 +218,8 @@ KONTEKS MAHASISWA SAAT INI:
         let hadExecutionErrors = false;
 
         const runStartedAt = new Map<string, number>();
+        const toolInputs = new Map<string, unknown>();
+        const evalContexts: string[] = [];
 
         try {
           for await (const event of eventStream) {
@@ -269,6 +273,7 @@ KONTEKS MAHASISWA SAAT INI:
 
               case "on_tool_start": {
                 runStartedAt.set(event.run_id, Date.now());
+                toolInputs.set(event.run_id, event.data.input);
 
                 logSection(terminal.yellow, "HARNESS DISPATCH", [`Calling Tool: ${colorize(terminal.bold, event.name)}`, `Run ID: ${event.run_id}`, "Args:", formatLogValue(event.data.input)]);
 
@@ -282,6 +287,8 @@ KONTEKS MAHASISWA SAAT INI:
 
                 const duration = runStart ? Date.now() - runStart : 0;
 
+                evalContexts.push(...formatToolTrace(event.name, toolInputs.get(event.run_id), event.data.output));
+
                 logSection(terminal.green, "TOOL COMPLETED", [`Result from: ${colorize(terminal.bold, event.name)}`, `Duration: ${duration}ms`, "Output:", formatLogValue(event.data.output)]);
 
                 break;
@@ -289,6 +296,8 @@ KONTEKS MAHASISWA SAAT INI:
 
               case "on_tool_error": {
                 hadExecutionErrors = true;
+
+                evalContexts.push(...formatToolTrace(event.name, toolInputs.get(event.run_id), { error: getErrorMessage(event.data.error) }));
 
                 console.error(`\n${colorize(terminal.red, "[TOOL ERROR]")} ${event.name}`);
 
@@ -314,6 +323,16 @@ KONTEKS MAHASISWA SAAT INI:
           console.log(colorize(terminal.blue, "[AGENT] Saving interaction to memory..."));
 
           await this.memoryManager.saveInteraction(userMessage, fullAiResponse);
+
+          if (scenario) {
+            try {
+              saveEvalLog(scenario, userMessage, evalContexts, fullAiResponse);
+              console.log(colorize(terminal.blue, `[EVAL] ${scenario.scenarioId} disimpan ke log_krs.json`));
+            } catch (error) {
+              // Kegagalan logging tidak boleh menggagalkan jawaban ke pengguna
+              console.error(colorize(terminal.red, "[EVAL LOG ERROR]"), getErrorMessage(error));
+            }
+          }
 
           logSection(terminal.blue, "AGENT FINAL RESPONSE", [fullAiResponse || "(Empty response)"]);
 
