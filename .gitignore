@@ -16,6 +16,8 @@
 !.yarn/releases
 !.yarn/versions
 
+repomix-output.xml
+
 # testing
 /coverage
 
