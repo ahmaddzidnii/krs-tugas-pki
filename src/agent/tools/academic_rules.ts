@@ -14,7 +14,7 @@ export const SEARCH_ACADEMIC_RULES = tool(
             const mahasiswa = session?.user;
 
             const results = await searchVectorStore(query, {
-                topK: 3,
+                topK: 5,
                 minScore: 0.55, // Mengabaikan dokumen dengan kemiripan di bawah 55%
                 filter: mahasiswa
                     ? {

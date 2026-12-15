@@ -25,10 +25,10 @@ export interface SearchResult extends VectorRecord {
 }
 
 export interface StudentContextFilter {
-    jenjang?: string;    // Contoh: "S1" | "S2"
-    fakultas?: string;   // Contoh: "FST"
-    prodi?: string;      // Contoh: "TIF" | "Informatika"
-    kategori?: string;   // Contoh: "AKADEMIK" | "KRS" | "SKRIPSI"
+    jenjang?: string;
+    fakultas?: string;
+    prodi?: string;
+    kategori?: string;
 }
 
 export interface SearchOptions {
@@ -44,6 +44,40 @@ const VECTOR_STORE_FILE = path.join(
 
 let memoryStoreCache: VectorRecord[] | null = null;
 
+const FAKULTAS_ALIAS: Record<string, string> = {
+    "SAINS DAN TEKNOLOGI": "FST",
+    "ILMU TARBIYAH DAN KEGURUAN": "FITK",
+    "DAKWAH DAN KOMUNIKASI": "FDK",
+    "USHULUDDIN DAN PEMIKIRAN ISLAM": "FUPI",
+    "EKONOMI DAN BISNIS ISLAM": "FEBI",
+    "SYARIAH DAN HUKUM": "FSH",
+    "ILMU SOSIAL DAN HUMANIORA": "FISHUM",
+    "ADAB DAN ILMU BUDAYA": "FADIB",
+};
+
+const PRODI_ALIAS: Record<string, string> = {
+    "INFORMATIKA": "TIF",
+    "TEKNIK INFORMATIKA": "TIF",
+    "TEKNIK INDUSTRI": "TIN",
+    "SISTEM INFORMASI": "SI",
+    "MATEMATIKA": "MTK",
+    "FISIKA": "FIS",
+    "KIMIA": "KIM",
+    "BIOLOGI": "BIO",
+};
+
+function normalizeFakultas(raw?: string): string | undefined {
+    if (!raw) return undefined;
+    const upper = raw.toUpperCase().replace(/^FAKULTAS\s+/, "").trim();
+    return FAKULTAS_ALIAS[upper] ?? upper;
+}
+
+function normalizeProdi(raw?: string): string | undefined {
+    if (!raw) return undefined;
+    const upper = raw.toUpperCase().trim();
+    return PRODI_ALIAS[upper] ?? upper;
+}
+
 function loadVectorStore(): VectorRecord[] {
     if (memoryStoreCache) return memoryStoreCache;
 
@@ -58,7 +92,6 @@ function loadVectorStore(): VectorRecord[] {
     return memoryStoreCache;
 }
 
-// Fallback jika file JSON lama belum memiliki field metadata
 function parseMetadataFromFileName(fileName: string): DocMetadata {
     const match = fileName.match(/^\[(.*?)\]/);
     if (!match) {
@@ -91,71 +124,98 @@ function dotProduct(vecA: number[], vecB: number[]): number {
     return score;
 }
 
+function computeKeywordBonus(query: string, content: string): number {
+    const stopWords = new Set(["yang", "dan", "di", "ke", "dari", "untuk", "pada", "adalah", "itu", "aja", "apa", "berapa", "bagaimana", "uin", "sunan", "kalijaga"]);
+    const tokens = query
+        .toLowerCase()
+        .replace(/[^a-z0-9\s-]/g, " ")
+        .split(/\s+/)
+        .filter((t) => t.length >= 3 && !stopWords.has(t));
+
+    if (tokens.length === 0) return 0;
+
+    const lowerContent = content.toLowerCase();
+    let matched = 0;
+    for (const token of tokens) {
+        if (lowerContent.includes(token)) matched++;
+    }
+
+    return (matched / tokens.length) * 0.15; // Maksimal bonus +15%
+}
+
 export async function searchVectorStore(
     query: string,
     options: SearchOptions = {}
 ): Promise<SearchResult[]> {
-    const { topK = 3, minScore = 0.58, filter } = options;
+    const { topK = 5, minScore = 0.55, filter } = options;
 
     let records = loadVectorStore();
+    const normFakultas = normalizeFakultas(filter?.fakultas);
+    const normProdi = normalizeProdi(filter?.prodi);
+    const isAskingSkripsi = /\b(skripsi|tesis|disertasi|proposal|munaqosyah|transliterasi|bab\s+[ivx1-5])\b/i.test(query);
 
-    // 1. Pre-filtering berdasarkan profil mahasiswa (Jenjang, Fakultas, Prodi)
-    if (filter) {
-        records = records.filter((record) => {
-            const meta = record.metadata ?? parseMetadataFromFileName(record.fileName);
+    // 1. Pre-filtering profil mahasiswa & kategori
+    records = records.filter((record) => {
+        const meta = record.metadata ?? parseMetadataFromFileName(record.fileName);
 
-            // Filter jenjang (mahasiswa S1 tidak membaca pedoman S2)
-            if (filter.jenjang && meta.jenjang !== "ALL" && meta.jenjang !== filter.jenjang) {
-                return false;
-            }
+        // Default jenjang ke S1 jika tidak dispesifikkan agar tidak tercampur S2
+        const targetJenjang = filter?.jenjang ?? (/\b(s2|magister|pascasarjana)\b/i.test(query) ? "S2" : "S1");
+        if (meta.jenjang !== "ALL" && meta.jenjang !== targetJenjang) {
+            return false;
+        }
 
-            // Filter fakultas (mahasiswa FST tidak membaca pedoman FISHUM, FDK, dll)
-            if (filter.fakultas && meta.fakultas !== "ALL") {
-                const isMatch = filter.fakultas.toUpperCase().includes(meta.fakultas.toUpperCase());
-                if (!isMatch) return false;
-            }
+        if (normFakultas && meta.fakultas !== "ALL") {
+            if (!normFakultas.includes(meta.fakultas.toUpperCase())) return false;
+        }
 
-            // Filter prodi jika dokumen spesifik prodi tertentu
-            if (filter.prodi && meta.prodi !== "ALL") {
-                const isProdiMatch = filter.prodi.toUpperCase().includes(meta.prodi.toUpperCase());
-                if (!isProdiMatch) return false;
-            }
+        if (normProdi && meta.prodi !== "ALL") {
+            if (!normProdi.includes(meta.prodi.toUpperCase())) return false;
+        }
 
-            // Filter kategori dokumen jika ditentukan
-            if (filter.kategori && meta.kategori !== "UMUM" && meta.kategori !== filter.kategori) {
-                return false;
-            }
+        if (filter?.kategori && meta.kategori !== "UMUM" && meta.kategori !== filter.kategori) {
+            return false;
+        }
 
-            return true;
-        });
-    }
+        // Jangan campur panduan skripsi jika user bertanya aturan akademik umum
+        if (!isAskingSkripsi && meta.kategori === "SKRIPSI") {
+            return false;
+        }
 
-    // 2. Hitung vektor query via CPU/Transformers lokal
+        return true;
+    });
+
+    // 2. Hitung vektor query
     const queryVector = await generateLocalVector(query);
 
-    // 3. Kalkulasi similarity score dan saring nilai di bawah threshold
+    // 3. Hybrid scoring (Semantic + Keyword Bonus + Boost Tahun Terbaru)
     const scoredResults: SearchResult[] = [];
     for (const record of records) {
-        const score = dotProduct(queryVector, record.embedding);
-        if (score >= minScore) {
+        const meta = record.metadata ?? parseMetadataFromFileName(record.fileName);
+        const semanticScore = dotProduct(queryVector, record.embedding);
+        const keywordBonus = computeKeywordBonus(query, record.content);
+        const recencyBonus = meta.tahun && Number(meta.tahun) >= 2021 ? 0.03 : 0;
+
+        const finalScore = semanticScore + keywordBonus + recencyBonus;
+
+        if (finalScore >= minScore) {
             scoredResults.push({
                 ...record,
-                score,
+                score: Math.min(finalScore, 0.999),
             });
         }
     }
 
-    // 4. Urutkan dari skor tertinggi ke terendah
     scoredResults.sort((a, b) => b.score - a.score);
 
-    // 5. Deduplikasi: Hanya ambil 1 chunk terbaik dari setiap file
-    const seenFiles = new Set<string>();
+    // 4. Deduplikasi per (fileName + page), BUKAN per fileName saja
+    const seenPageKeys = new Set<string>();
     const uniqueResults: SearchResult[] = [];
 
     for (const result of scoredResults) {
-        if (!seenFiles.has(result.fileName)) {
+        const key = `${result.fileName}::${result.page}`;
+        if (!seenPageKeys.has(key)) {
             uniqueResults.push(result);
-            seenFiles.add(result.fileName);
+            seenPageKeys.add(key);
         }
         if (uniqueResults.length >= topK) break;
     }
